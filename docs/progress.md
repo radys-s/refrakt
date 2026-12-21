@@ -97,3 +97,25 @@ RCE v Next.js. Projekt prošel `npm audit` / OSV auditem a zranitelné závislos
 **What worked:** calling the app at the ASGI level showed exactly whether the body was read before the token check. A fake OpenAI-compatible server on loopback let me check the litellm bump through the real HTTP path on both versions without any keys.
 
 **Next:** the five Low items in the report need a decision from Tomáš. Also, `tests/test_tool_loop.py` fails when run on its own because it depends on state from other test files. That is not a security issue, but it is worth isolating.
+
+
+## 2026-12-21 — Test isolation and two Low security fixes
+
+**What and why:** `tests/test_tool_loop.py` failed on its own but passed in the full suite. Tomáš asked for the hidden dependency to be found and removed, and for the five Low items left by the November security review to be settled.
+
+**Why the test failed alone:** the tables are created by `init_db()`, which only the app's lifespan ran, so a test had them only if a `client` test had run first. `test_tool_loop` reads `AppSetting` through the chat path without a client and hit an empty SQLite file. Five files had their own `init_db()` call as a workaround and two more wiped auth tables by hand. Shuffling the order then showed a second dependency: rows one test left behind (an owner account) broke `test_registering_a_known_address_with_the_wrong_password_sends_no_mail`.
+
+**Changes**
+- `conftest.py` builds the schema once per session and empties every table before each test. The seven per-file workarounds are gone. Dropping and recreating the schema per test also worked but took the suite from 9 s to 31 s; deleting rows costs about 1 s.
+- `pytest-randomly` joined the dev extras, so CI shuffles the order on every run.
+- Finding #10: a TOTP code can no longer be used twice. The step is claimed with one conditional `UPDATE`, so two parallel requests cannot both pass; `/totp/confirm` records the enrolment step.
+- Finding #8: `/email/resend` refuses expired challenges (410), no longer extends the deadline or resets the guess count, and goes through the throttle guard.
+
+**Numbers**
+- Every test file passes alone (17 of 17; before, `test_tool_loop` failed 5 of 11).
+- Full suite: 217 → 224 tests, green with the default order and 11 random seeds.
+- Mails per abandoned challenge: unlimited → at most 20.
+
+**What worked:** two free workers wrote #8 and #10 in separate worktrees; their logic held, but both re-added the `init_db()`/wipe boilerplate, which I stripped when porting. My own review found the check-then-write race in the TOTP claim; the worker's tests had not covered it.
+
+**Next:** Tomáš decides items 7, 9 and 11 (owner-claim squat, `X-Forwarded-For` on Render, GCM associated data).
