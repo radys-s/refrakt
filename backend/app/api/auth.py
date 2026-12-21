@@ -27,6 +27,7 @@ from urllib.parse import parse_qs, quote
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
+from sqlalchemy import or_, update
 from sqlmodel import Session
 
 from app import mail
@@ -552,6 +553,23 @@ def email_verify(
     return _sign_in(session, response, user, ip)
 
 
+def _claim_totp_step(session: Session, user: AppUser, step: int) -> bool:
+    """Record `step` as the user's last accepted TOTP step, unless it is not newer.
+
+    One conditional UPDATE, so two requests racing with the same code cannot
+    both read the old step and both get in: the database lets one through.
+    """
+    claimed = session.execute(
+        update(AppUser)
+        .where(AppUser.id == user.id)
+        .where(or_(AppUser.totp_last_step.is_(None), AppUser.totp_last_step < step))
+        .values(totp_last_step=step)
+    ).rowcount
+    session.commit()
+    session.refresh(user)
+    return claimed == 1
+
+
 @router.post("/totp/verify")
 def totp_verify(
     payload: VerifyPayload,
@@ -584,16 +602,11 @@ def totp_verify(
 
     code = payload.code.strip()
     step = totp.matched_step(user.totp_secret, code)
-    if step is not None:
-        # A code is only good for its own step. One already accepted means this
-        # is a replay — the captured code typed a second time — and it is
-        # refused exactly like a wrong code: same status, same message, same
-        # failure counting. The check happens before anything is consumed.
-        if user.totp_last_step is not None and step <= user.totp_last_step:
-            step = None
-        else:
-            user.totp_last_step = step
-            session.add(user)
+    if step is not None and not _claim_totp_step(session, user, step):
+        # A code is only good once. One whose step was already accepted is a
+        # replay and is refused exactly like a wrong code: same status, same
+        # message, same failure counting.
+        step = None
 
     if step is None and not challenges.redeem_recovery(session, user.id, code):
         # Counted on the challenge as well as the IP, so five wrong codes burn

@@ -158,3 +158,20 @@ def test_the_migrated_column_exists_on_an_existing_table(tmp_path, monkeypatch):
     with Session(app_db.engine) as session:
         user = session.exec(select(AppUser)).one()
         assert user.totp_last_step is None
+
+
+def test_two_racing_requests_with_one_code_let_only_one_through():
+    """Both requests load the user before either writes. A check on the loaded
+    row would see no accepted step in both and let both sign in; the claim has
+    to be decided by the database."""
+    from app.api.auth import _claim_totp_step
+
+    user_id = _fresh_user_id()
+    step = 1_000_000 // totp.PERIOD_SECONDS
+    with Session(engine) as first, Session(engine) as second:
+        a = first.get(AppUser, user_id)
+        b = second.get(AppUser, user_id)
+        assert a.totp_last_step is None and b.totp_last_step is None
+
+        assert _claim_totp_step(first, a, step) is True
+        assert _claim_totp_step(second, b, step) is False
