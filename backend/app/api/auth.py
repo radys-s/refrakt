@@ -34,7 +34,7 @@ from app.auth import challenges, core, identities, oauth, ratelimit, throttle, t
 from app.auth.guard import SAFE_METHODS, enforce_origin
 from app.config import settings
 from app.db import get_session
-from app.models.auth import AppUser
+from app.models.auth import AppUser, utcnow
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -617,6 +617,9 @@ async def email_resend(
     session: Session = Depends(get_session),
 ):
     enforce_origin(request)
+    ip = _client_ip(request)
+    _guard_throttle(session, ip)
+
     try:
         challenge = challenges.load(session, payload.challenge_id)
     except challenges.ChallengeError as exc:
@@ -626,6 +629,8 @@ async def email_resend(
         raise HTTPException(status_code=409, detail="Tenhle krok se e-mailem neověřuje.")
     if challenge.consumed_at is not None:
         raise HTTPException(status_code=409, detail="Tenhle kód už byl použitý.")
+    if challenges._aware(challenge.expires_at) <= utcnow():
+        raise HTTPException(status_code=410, detail="Kód vypršel. Začni přihlášení znovu.")
 
     wait = challenges.may_resend(challenge)
     if wait:
