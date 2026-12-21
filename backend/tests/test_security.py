@@ -376,11 +376,7 @@ def test_expired_sessions_are_pruned_when_a_new_one_is_issued(db):
     """
     from datetime import timedelta
 
-    from app.db import init_db
     from app.models.auth import AppUser, AuthSession
-
-    # Tabulky jinak zakládá až lifespan aplikace; tenhle test klienta nemá.
-    init_db()
 
     user = AppUser(provider="local", subject="prune-test")
     db.add(user)

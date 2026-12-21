@@ -33,6 +33,9 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.3",
+    # Shuffles test order on every run, so a test that leans on another one
+    # fails in CI instead of only when someone runs a file alone.
+    "pytest-randomly>=3.15",
     "httpx>=0.27",
 ]
 

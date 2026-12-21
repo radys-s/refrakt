@@ -16,31 +16,14 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 import httpx
 import pytest
-from sqlmodel import Session, select
+from sqlmodel import select
 
 from app.auth import oauth, ratelimit
 from app.config import settings
-from app.db import engine, init_db
-from app.models.auth import AppUser, AuthIdentity, AuthSession
+from app.models.auth import AppUser
 
 OWNER = "owner@example.com"
 CLIENT_ID = "test-client-id"
-
-
-def _wipe() -> None:
-    init_db()  # the tables exist only once something has started the app
-    with Session(engine) as session:
-        for model in (AuthSession, AuthIdentity, AppUser):
-            for row in session.exec(select(model)).all():
-                session.delete(row)
-        session.commit()
-
-
-@pytest.fixture(autouse=True)
-def no_account():
-    _wipe()
-    yield
-    _wipe()
 
 
 def _id_token(**claims) -> str:

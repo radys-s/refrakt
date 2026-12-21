@@ -10,20 +10,12 @@ Endpoint se volá přímo se session: v public módu je za přihlášením a ten
 test je o mazání, ne o autentizaci.
 """
 
-import pytest
 from sqlmodel import Session, select
 
 from app.api.conversations import delete_conversation
 from app.db import engine
 from app.models.conversation import Conversation, Message
 
-
-@pytest.fixture(autouse=True)
-def schema():
-    """Tabulky vytváří jinak až lifespan aplikace; tenhle test klienta nemá."""
-    from app.db import init_db
-
-    init_db()
 
 
 def _thread_with(messages: int) -> int:

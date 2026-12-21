@@ -20,13 +20,6 @@ from app.db import engine
 from app.models.conversation import Conversation, Message
 
 
-@pytest.fixture(autouse=True)
-def schema():
-    """Tabulky vytváří jinak až lifespan aplikace; tyhle testy klienta nemají."""
-    from app.db import init_db
-
-    init_db()
-
 
 def _utc(days_ago: int) -> datetime:
     return datetime.now(timezone.utc) - timedelta(days=days_ago)

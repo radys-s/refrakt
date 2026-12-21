@@ -23,13 +23,6 @@ from app.routing import effort as effort_tiers
 from app.routing import plan as planning
 
 
-@pytest.fixture(autouse=True)
-def schema():
-    """Tabulky vytváří jinak až lifespan aplikace; tyhle testy klienta nemají."""
-    from app.db import init_db
-
-    init_db()
-
 
 @pytest.fixture()
 def thread():
