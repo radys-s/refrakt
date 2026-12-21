@@ -43,6 +43,14 @@ class AppUser(SQLModel, table=True):
     totp_secret: Optional[str] = None
     totp_confirmed: bool = False
 
+    # The last 30-second time step whose code has been accepted. A code is
+    # valid for at most `2 * window + 1` steps, so remembering the step is what
+    # keeps a captured one from being typed twice: a replayed code matches an
+    # earlier step than the one it was accepted on, and is refused like a wrong
+    # code. Nullable because rows written before this existed have no step yet,
+    # and an account without a confirmed authenticator has used no code.
+    totp_last_step: Optional[int] = None
+
 
 class AuthIdentity(SQLModel, table=True):
     """One way of signing in. A user may have several.

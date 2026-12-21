@@ -64,21 +64,35 @@ def code_at(shared_secret: str, counter: int) -> str:
     return str(value % (10**DIGITS)).zfill(DIGITS)
 
 
-def verify(shared_secret: str, code: str, window: int = DEFAULT_WINDOW) -> bool:
-    """Constant-time comparison against every code in the window."""
+def matched_step(
+    shared_secret: str, code: str, window: int = DEFAULT_WINDOW
+) -> int | None:
+    """The absolute time step this code matches, or None.
+
+    Constant-time in the same sense `verify` was: every code in the window is
+    compared, none earlier than the rest, so the length of the work leaks
+    nothing about which step (if any) matched. The step is absolute —
+    `counter + offset` — because the caller compares it against a stored
+    watermark: a code replayed later matches an earlier step and must lose.
+    """
     cleaned = "".join(ch for ch in (code or "") if ch.isdigit())
     if len(cleaned) != DIGITS or not shared_secret:
-        return False
+        return None
 
     try:
         counter = int(time.time()) // PERIOD_SECONDS
         # `any(...)` over a generator would short-circuit and leak, through
-        # timing, roughly which step matched. Summing every comparison keeps
-        # the work constant.
-        matches = sum(
-            hmac.compare_digest(code_at(shared_secret, counter + step), cleaned)
-            for step in range(-window, window + 1)
-        )
+        # timing, roughly which step matched. Comparing every code keeps the
+        # work constant.
+        matched = None
+        for step in range(-window, window + 1):
+            if hmac.compare_digest(code_at(shared_secret, counter + step), cleaned):
+                matched = counter + step
+        return matched
     except (ValueError, TypeError, base64.binascii.Error):
-        return False
-    return matches > 0
+        return None
+
+
+def verify(shared_secret: str, code: str, window: int = DEFAULT_WINDOW) -> bool:
+    """Constant-time comparison against every code in the window."""
+    return matched_step(shared_secret, code, window) is not None

@@ -583,9 +583,19 @@ def totp_verify(
         raise _fail(session, ip, "Dvoufázové ověření není nastavené.")
 
     code = payload.code.strip()
-    if not totp.verify(user.totp_secret, code) and not challenges.redeem_recovery(
-        session, user.id, code
-    ):
+    step = totp.matched_step(user.totp_secret, code)
+    if step is not None:
+        # A code is only good for its own step. One already accepted means this
+        # is a replay — the captured code typed a second time — and it is
+        # refused exactly like a wrong code: same status, same message, same
+        # failure counting. The check happens before anything is consumed.
+        if user.totp_last_step is not None and step <= user.totp_last_step:
+            step = None
+        else:
+            user.totp_last_step = step
+            session.add(user)
+
+    if step is None and not challenges.redeem_recovery(session, user.id, code):
         # Counted on the challenge as well as the IP, so five wrong codes burn
         # this login attempt and force the password step to be repeated.
         challenge.attempts += 1
@@ -656,10 +666,15 @@ def totp_confirm(
     user = _require_session(request, session)
     if not user.totp_secret:
         raise HTTPException(status_code=409, detail="Nejdřív si nech vygenerovat klíč.")
-    if not totp.verify(user.totp_secret, payload.code):
+    step = totp.matched_step(user.totp_secret, payload.code)
+    if step is None:
         raise HTTPException(status_code=401, detail="Kód nesedí. Zkontroluj čas na telefonu.")
 
+    # The watermark starts at enrolment, not at the first login: without it the
+    # code that proved the app was configured could still be typed back at
+    # `/totp/verify` to sign in.
     user.totp_confirmed = True
+    user.totp_last_step = step
     session.add(user)
     session.commit()
     # Issued here and shown exactly once: they are the only way back in if the

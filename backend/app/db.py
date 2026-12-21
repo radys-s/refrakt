@@ -151,6 +151,9 @@ _APPUSER_COLUMNS: dict[str, str] = {
     "email_verified": "BOOLEAN NOT NULL DEFAULT 0",
     "totp_secret": "TEXT",
     "totp_confirmed": "BOOLEAN NOT NULL DEFAULT 0",
+    # The time step of the last accepted TOTP code; the replay guard. Nullable:
+    # a pre-existing row has accepted no step yet, which is the same as None.
+    "totp_last_step": "INTEGER",
 }
 
 _COLUMNS: dict[str, dict[str, str]] = {
