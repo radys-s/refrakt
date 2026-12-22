@@ -216,6 +216,9 @@ def test_resend_rotates_the_pending_code_without_extending_it(client, db, mailed
     pending.attempts = 3
     db.add(pending)
     db.commit()
+    from app.api import auth as auth_api
+
+    auth_api._last_mailed.clear()
 
     resent = client.post(
         "/api/auth/email/resend",
@@ -257,3 +260,50 @@ def test_wrong_codes_burn_a_pending_signup(client, db, mailed):
     throttle.reset(db)
     assert _verify(client, challenge_id, code).status_code == 401
     assert db.exec(select(AppUser)).all() == []
+
+
+def _resend(client, challenge_id: int):
+    return client.post(
+        "/api/auth/email/resend", json={"challenge_id": challenge_id}, headers=ORIGIN
+    )
+
+
+def _age_all_pending(db):
+    from app.models.auth import PendingSignup
+
+    for row in db.exec(select(PendingSignup)).all():
+        row.last_sent_at = utcnow() - timedelta(seconds=31)
+        db.add(row)
+    db.commit()
+
+
+def test_stacked_pending_rows_do_not_multiply_resent_mail(client, db, mailed):
+    """Each live row has its own resend clock; the address cooldown caps them all."""
+    from app.api import auth as auth_api
+
+    ids = []
+    for _ in range(3):
+        auth_api._last_mailed.clear()
+        ids.append(_register(client, OWNER, PASSWORD_A).json()["challenge_id"])
+    _age_all_pending(db)
+    auth_api._last_mailed.clear()
+    before = len(mailed)
+
+    statuses = [_resend(client, cid).status_code for cid in ids]
+    assert statuses == [200, 429, 429]
+    assert len(mailed) == before + 1
+
+
+def test_a_pending_row_gets_no_mail_once_the_address_has_an_account(client, db, mailed):
+    from app.api import auth as auth_api
+
+    stranger = _register(client, OWNER, PASSWORD_A).json()["challenge_id"]
+    auth_api._last_mailed.clear()
+    owner = _register(client, OWNER, PASSWORD_B).json()["challenge_id"]
+    assert _verify(client, owner, _code(mailed[-1][1])).status_code == 200
+
+    _age_all_pending(db)
+    auth_api._last_mailed.clear()
+    before = len(mailed)
+    assert _resend(client, stranger).status_code == 410
+    assert len(mailed) == before

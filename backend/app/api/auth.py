@@ -35,7 +35,7 @@ from app.auth import challenges, core, identities, oauth, ratelimit, signup, thr
 from app.auth.guard import SAFE_METHODS, client_ip, enforce_origin
 from app.config import settings
 from app.db import get_session
-from app.models.auth import AppUser, utcnow
+from app.models.auth import AppUser, PendingSignup, utcnow
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -735,6 +735,14 @@ async def email_resend(
     try:
         if payload.challenge_id < 0:
             row = signup.load(session, -payload.challenge_id)
+            # Several live pending rows can exist for one address, so a per-row
+            # cooldown would let a stranger multiply the mail sent to it. The
+            # per-address cooldown caps that, and a row whose address already
+            # has an account can never become one, so it gets no more mail.
+            if identities.find_identity(session, identities.EMAIL_PROVIDER, row.email):
+                session.delete(row)
+                session.commit()
+                raise HTTPException(status_code=410, detail="Tahle adresa už účet má.")
             purpose = challenges.PURPOSE_VERIFY
             expired = "Kód vypršel. Začni registraci znovu."
         else:
@@ -750,6 +758,8 @@ async def email_resend(
         raise HTTPException(status_code=409, detail="Tenhle kód už byl použitý.")
     if challenges._aware(row.expires_at) <= utcnow():
         raise HTTPException(status_code=410, detail=expired)
+    if isinstance(row, PendingSignup):
+        _check_mail_cooldown(row.email)
 
     wait = challenges.may_resend(row)
     if wait:
@@ -759,6 +769,7 @@ async def email_resend(
     subject, body = _mail_body(code, purpose)
     if not await mail.send(row.email, subject, body):
         raise HTTPException(status_code=503, detail="Nepodařilo se odeslat kód na e-mail.")
+    _last_mailed[row.email] = time.monotonic()
     return {"sent": True, "email": _mask(row.email)}
 
 
