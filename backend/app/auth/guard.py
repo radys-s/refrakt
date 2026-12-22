@@ -51,8 +51,10 @@ def client_ip(request: Request) -> str:
        `CF-Connecting-IP`, which Cloudflare sets on every request and refuses
        to accept from a client.
     2. Otherwise the `X-Forwarded-For` entry `TRUSTED_PROXY_HOPS` from the
-       right. A shorter chain did not pass through every proxy, so it proves
-       nothing and the TCP peer is used.
+       right. A shorter chain skipped a proxy (someone reached Render without
+       Cloudflare), so its rightmost entry is used: the nearest proxy wrote
+       it. The TCP peer is no fallback here, because uvicorn has already
+       replaced it with the leftmost, client-written entry.
 
     Locally there is no proxy and nothing is read from headers: the TCP peer is
     the truth, and a header would let anything on the machine pose as anyone.
@@ -66,6 +68,8 @@ def client_ip(request: Request) -> str:
         hops = [hop.strip() for hop in forwarded.split(",") if hop.strip()]
         if len(hops) >= settings.trusted_proxy_hops:
             return hops[-settings.trusted_proxy_hops]
+        if hops:
+            return hops[-1]
     return request.client.host if request.client else "unknown"
 
 LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}

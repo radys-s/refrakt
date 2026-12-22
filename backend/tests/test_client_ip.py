@@ -41,8 +41,23 @@ def test_render_chain_resolves_to_the_visitor(monkeypatch):
     assert client_ip(_request(chain, cf_connecting_ip="1.2.3.4")) == "1.2.3.4"
     # Without the header, the third entry from the right.
     assert client_ip(_request(chain)) == "1.2.3.4"
-    # A chain shorter than the proxies it should have crossed proves nothing.
-    assert client_ip(_request("6.6.6.6, 10.1.0.1")) == "10.0.0.1"
+
+
+def test_a_short_chain_never_falls_back_to_a_client_written_entry(monkeypatch):
+    """A request that skipped Cloudflare carries a chain shorter than the hop count.
+
+    uvicorn's `--proxy-headers --forwarded-allow-ips='*'` has already replaced
+    the TCP peer with the leftmost entry, which the client wrote, so the peer is
+    no fallback. The rightmost entry was appended by the nearest proxy.
+    """
+    from app.auth.guard import client_ip
+
+    monkeypatch.setattr(settings, "public_mode", True)
+    monkeypatch.setattr(settings, "client_ip_header", "CF-Connecting-IP")
+    monkeypatch.setattr(settings, "trusted_proxy_hops", 3)
+    for spoof in ("6.6.6.6", "7.7.7.7"):
+        rewritten = _request(f"{spoof}, 10.1.0.1", peer=spoof)
+        assert client_ip(rewritten) == "10.1.0.1"
 
 
 def test_local_mode_ignores_the_header(monkeypatch):

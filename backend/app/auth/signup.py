@@ -70,8 +70,3 @@ def challenge_id(pending: PendingSignup) -> int:
     payload field and no frontend change is needed, and no id is ambiguous.
     """
     return -pending.id
-
-
-def pending_id(challenge_id: int) -> int | None:
-    """The pending row a negative `challenge_id` refers to, or None."""
-    return -challenge_id if challenge_id < 0 else None
