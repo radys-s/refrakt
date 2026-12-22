@@ -31,11 +31,11 @@ from sqlalchemy import or_, update
 from sqlmodel import Session
 
 from app import mail
-from app.auth import challenges, core, identities, oauth, ratelimit, throttle, totp
-from app.auth.guard import SAFE_METHODS, enforce_origin
+from app.auth import challenges, core, identities, oauth, ratelimit, signup, throttle, totp
+from app.auth.guard import SAFE_METHODS, client_ip, enforce_origin
 from app.config import settings
 from app.db import get_session
-from app.models.auth import AppUser, utcnow
+from app.models.auth import AppUser, PendingSignup, utcnow
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -69,18 +69,6 @@ class ResendPayload(BaseModel):
 
 class CodePayload(BaseModel):
     code: str = Field(min_length=1, max_length=64)
-
-
-def _client_ip(request: Request) -> str:
-    """The caller's address, as rewritten by uvicorn's proxy-header handling.
-
-    Behind Render's TLS terminator `request.client.host` is the proxy unless
-    uvicorn is started with `--proxy-headers --forwarded-allow-ips="*"`, which
-    the Dockerfile does. Without that every attacker in the world shares one
-    rate-limit bucket with Tomáš — and so the throttle would lock *him* out
-    while doing nothing to them.
-    """
-    return request.client.host if request.client else "unknown"
 
 
 def _issue_cookies(response: Response, token: str, csrf: str) -> None:
@@ -238,7 +226,7 @@ def auth_state(request: Request, session: Session = Depends(get_session)):
         "email_enabled": mail.is_configured() or not settings.public_mode,
         "min_passcode_length": core.MIN_PASSCODE_LEN,
         "min_password_length": MIN_EMAIL_PASSWORD_LEN,
-        "locked_for_seconds": throttle.lockout_remaining(session, _client_ip(request)),
+        "locked_for_seconds": throttle.lockout_remaining(session, client_ip(request)),
     }
 
 
@@ -285,7 +273,7 @@ def setup(
         display_name="Já",
         secret_hash=core.hash_passcode(passcode),
     )
-    return _sign_in(session, response, user, _client_ip(request))
+    return _sign_in(session, response, user, client_ip(request))
 
 
 @router.post("/login")
@@ -296,7 +284,7 @@ def login(
     session: Session = Depends(get_session),
 ):
     enforce_origin(request)
-    ip = _client_ip(request)
+    ip = client_ip(request)
     if not settings.passcode_login_enabled:
         raise HTTPException(status_code=403, detail="Přihlášení kódem je vypnuté.")
     _guard_throttle(session, ip)
@@ -388,25 +376,51 @@ def _mail_cooldown_left(email: str) -> int:
     return max(0, int(_MAIL_COOLDOWN_SECONDS - (now - sent)) + 1)
 
 
-async def _send_challenge(session: Session, user: AppUser, email: str, purpose: str) -> dict:
+def _check_mail_cooldown(email: str) -> None:
     waiting = _mail_cooldown_left(email)
     if waiting:
         raise HTTPException(
             status_code=429, detail=f"Kód už byl odeslán. Zkus to za {waiting} s."
         )
-    challenge, code = challenges.create(session, user.id, email, purpose)
+
+
+async def _deliver(session: Session, row, code: str, email: str, purpose: str) -> None:
+    """Mail `code`, or drop `row` if the provider refuses.
+
+    A row whose code went nowhere is unusable. Leaving it would mean the next
+    "poslat znovu" rotates a row the user never received a code for, which
+    reads as the resend not working. Shared by mailed challenges and pending
+    signups so the failure path is identical for both.
+    """
     subject, body = _mail_body(code, purpose)
     if not await mail.send(email, subject, body):
-        # The challenge exists but its code went nowhere, so it is unusable.
-        # Leaving it would mean the next "poslat znovu" rotates a row the user
-        # never received a code for, which reads as the resend not working.
-        session.delete(challenge)
+        session.delete(row)
         session.commit()
         raise HTTPException(status_code=503, detail="Nepodařilo se odeslat kód na e-mail.")
     _last_mailed[email] = time.monotonic()
+
+
+async def _send_challenge(session: Session, user: AppUser, email: str, purpose: str) -> dict:
+    _check_mail_cooldown(email)
+    challenge, code = challenges.create(session, user.id, email, purpose)
+    await _deliver(session, challenge, code, email, purpose)
     return {
         "stage": "2fa",
         "challenge_id": challenge.id,
+        "method": "email",
+        "email": _mask(email),
+    }
+
+
+async def _send_pending(session: Session, email: str, password_hash: str) -> dict:
+    # The cooldown is checked before the row is written: a 429 must not replace
+    # the pending signup whose code the user may still be typing in.
+    _check_mail_cooldown(email)
+    pending, code = signup.create(session, email, password_hash)
+    await _deliver(session, pending, code, email, challenges.PURPOSE_VERIFY)
+    return {
+        "stage": "2fa",
+        "challenge_id": signup.challenge_id(pending),
         "method": "email",
         "email": _mask(email),
     }
@@ -431,9 +445,14 @@ async def email_register(
     request: Request,
     session: Session = Depends(get_session),
 ):
-    """Create the account with an email address, or link one to it."""
+    """Start an e-mail signup, or link an address to a signed-in account.
+
+    An address with no identity and no signed-in user writes a pending signup
+    and nothing else — see `app.auth.signup`. The account itself is created by
+    `/email/verify`, once the mailed code proves the address.
+    """
     enforce_origin(request)
-    ip = _client_ip(request)
+    ip = client_ip(request)
     _guard_throttle(session, ip)
 
     if not identities.valid_email(payload.email):
@@ -451,11 +470,29 @@ async def email_register(
     # rewrite the credential it was checked against — so without this, anyone
     # could type the owner's address with any password and have a live login
     # code mailed to it.
+    current_user = _current_user(request, session)
     existing = identities.find_identity(session, identities.EMAIL_PROVIDER, email)
     if existing is not None and not core.verify_passcode(
         payload.password, existing.secret_hash
     ):
         raise _fail(session, ip, "Nesprávný e-mail nebo heslo.")
+
+    if existing is None and current_user is None:
+        # A brand-new address with nobody signed in: the address has not been
+        # proven, so nothing account-shaped may be written yet. Creating the
+        # account here is what let the first stranger to type `OWNER_EMAIL`
+        # claim the deployment and lock the owner out with `jiny_ucet`.
+        # `check_can_join` answers the owner and single-account rules without
+        # writing, so a refused address still fails at registration instead of
+        # getting a code mailed to it.
+        try:
+            identities.check_can_join(session, email=email, current_user=None)
+        except identities.NotTheOwner as exc:
+            raise _fail(session, ip, str(exc), status=403) from exc
+        except identities.DifferentAccount as exc:
+            raise _fail(session, ip, "jiny_ucet", status=403) from exc
+
+        return await _send_pending(session, email, core.hash_passcode(payload.password))
 
     try:
         user = identities.resolve(
@@ -464,7 +501,7 @@ async def email_register(
             subject=email,
             email=email,
             display_name=email,
-            current_user=_current_user(request, session),
+            current_user=current_user,
             secret_hash=core.hash_passcode(payload.password),
         )
     except identities.NotTheOwner as exc:
@@ -483,7 +520,7 @@ async def email_login(
 ):
     """Password check only. A session is issued by `/email/verify`, never here."""
     enforce_origin(request)
-    ip = _client_ip(request)
+    ip = client_ip(request)
     _guard_throttle(session, ip)
 
     email = identities.normalize_email(payload.email)
@@ -528,8 +565,11 @@ def email_verify(
 ):
     """The second factor. The only email route that issues cookies."""
     enforce_origin(request)
-    ip = _client_ip(request)
+    ip = client_ip(request)
     _guard_throttle(session, ip)
+
+    if payload.challenge_id < 0:
+        return _verify_pending_signup(payload, request, response, session, ip)
 
     try:
         pending = challenges.load(session, payload.challenge_id)
@@ -549,6 +589,65 @@ def email_verify(
             user.email = challenge.email
         session.add(user)
         session.commit()
+
+    return _sign_in(session, response, user, ip)
+
+
+def _verify_pending_signup(
+    payload: VerifyPayload,
+    request: Request,
+    response: Response,
+    session: Session,
+    ip: str,
+):
+    """Turn a proven pending signup into the account, then sign in.
+
+    This is the first point at which anything account-shaped is written. The
+    code was checked against the row that was created at registration, and only
+    now do the owner rules run — so an unverified registration for
+    `OWNER_EMAIL` cannot claim the account or block the real owner.
+    """
+    try:
+        pending = signup.load(session, -payload.challenge_id)
+        challenges.verify_row(session, pending, payload.code)
+    except challenges.ChallengeError as exc:
+        raise _fail(session, ip, str(exc)) from exc
+
+    # A pending row must never become a sign-in to an account that appeared
+    # while it waited. That happens when two rows for the same address were
+    # written (a re-register racing the first one) and the other verified
+    # first; this row lost, and `resolve()` would otherwise return that
+    # account without checking this row's password at all.
+    if identities.find_identity(session, identities.EMAIL_PROVIDER, pending.email) is not None:
+        session.delete(pending)
+        session.commit()
+        raise _fail(session, ip, "jiny_ucet", status=403)
+
+    try:
+        user = identities.resolve(
+            session,
+            provider=identities.EMAIL_PROVIDER,
+            subject=pending.email,
+            email=pending.email,
+            display_name=pending.email,
+            current_user=_current_user(request, session),
+            secret_hash=pending.password_hash,
+        )
+    except identities.NotTheOwner as exc:
+        session.delete(pending)
+        session.commit()
+        raise _fail(session, ip, str(exc), status=403) from exc
+    except identities.DifferentAccount as exc:
+        session.delete(pending)
+        session.commit()
+        raise _fail(session, ip, "jiny_ucet", status=403) from exc
+
+    user.email_verified = True
+    if not user.email:
+        user.email = pending.email
+    session.add(user)
+    session.delete(pending)
+    session.commit()
 
     return _sign_in(session, response, user, ip)
 
@@ -585,7 +684,7 @@ def totp_verify(
     exactly when a user reaches this screen and cannot produce a TOTP code.
     """
     enforce_origin(request)
-    ip = _client_ip(request)
+    ip = client_ip(request)
     _guard_throttle(session, ip)
 
     try:
@@ -630,30 +729,48 @@ async def email_resend(
     session: Session = Depends(get_session),
 ):
     enforce_origin(request)
-    ip = _client_ip(request)
+    ip = client_ip(request)
     _guard_throttle(session, ip)
 
     try:
-        challenge = challenges.load(session, payload.challenge_id)
+        if payload.challenge_id < 0:
+            row = signup.load(session, -payload.challenge_id)
+            # Several live pending rows can exist for one address, so a per-row
+            # cooldown would let a stranger multiply the mail sent to it. The
+            # per-address cooldown caps that, and a row whose address already
+            # has an account can never become one, so it gets no more mail.
+            if identities.find_identity(session, identities.EMAIL_PROVIDER, row.email):
+                session.delete(row)
+                session.commit()
+                raise HTTPException(status_code=410, detail="Tahle adresa už účet má.")
+            purpose = challenges.PURPOSE_VERIFY
+            expired = "Kód vypršel. Začni registraci znovu."
+        else:
+            row = challenges.load(session, payload.challenge_id)
+            if row.purpose not in challenges.MAILED_PURPOSES:
+                raise HTTPException(status_code=409, detail="Tenhle krok se e-mailem neověřuje.")
+            purpose = row.purpose
+            expired = "Kód vypršel. Začni přihlášení znovu."
     except challenges.ChallengeError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    if challenge.purpose not in challenges.MAILED_PURPOSES:
-        raise HTTPException(status_code=409, detail="Tenhle krok se e-mailem neověřuje.")
-    if challenge.consumed_at is not None:
+    if row.consumed_at is not None:
         raise HTTPException(status_code=409, detail="Tenhle kód už byl použitý.")
-    if challenges._aware(challenge.expires_at) <= utcnow():
-        raise HTTPException(status_code=410, detail="Kód vypršel. Začni přihlášení znovu.")
+    if challenges._aware(row.expires_at) <= utcnow():
+        raise HTTPException(status_code=410, detail=expired)
+    if isinstance(row, PendingSignup):
+        _check_mail_cooldown(row.email)
 
-    wait = challenges.may_resend(challenge)
+    wait = challenges.may_resend(row)
     if wait:
         raise HTTPException(status_code=429, detail=f"Počkej ještě {wait} s.")
 
-    code = challenges.rotate_code(session, challenge)
-    subject, body = _mail_body(code, challenge.purpose)
-    if not await mail.send(challenge.email, subject, body):
+    code = challenges.rotate_code(session, row)
+    subject, body = _mail_body(code, purpose)
+    if not await mail.send(row.email, subject, body):
         raise HTTPException(status_code=503, detail="Nepodařilo se odeslat kód na e-mail.")
-    return {"sent": True, "email": _mask(challenge.email)}
+    _last_mailed[row.email] = time.monotonic()
+    return {"sent": True, "email": _mask(row.email)}
 
 
 # ---------------------------------------------------------------------- TOTP
@@ -743,7 +860,7 @@ def oauth_start(provider_id: str, request: Request, session: Session = Depends(g
     # Unauthenticated and it costs a slot in the pending-handshake table, so it
     # gets a ceiling of its own.
     try:
-        ratelimit.check("oauth-start", _client_ip(request), limit=10, window=60.0)
+        ratelimit.check("oauth-start", client_ip(request), limit=10, window=60.0)
     except ratelimit.RateLimited as exc:
         raise HTTPException(
             status_code=429,

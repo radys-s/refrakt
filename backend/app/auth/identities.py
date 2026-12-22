@@ -88,6 +88,34 @@ def identities_for(session: Session, user_id: int) -> list[AuthIdentity]:
     )
 
 
+def check_can_join(
+    session: Session, *, email: str | None, current_user: AppUser | None
+) -> AppUser | None:
+    """Rules 1, 3 and 4 without writing anything.
+
+    Returns the existing account this identity may join, or `None` when there
+    is no account and the address is allowed to create it. Raises otherwise.
+
+    `/email/register` asks this before it stores a pending signup: the account
+    itself must not exist until the mailed code comes back, but "would this
+    address be allowed in" has to be answered at registration time too — or a
+    non-owner address gets a code mailed to it only to be refused later.
+    `resolve()` uses the same check, so the two can never disagree.
+    """
+    from app.auth import core
+
+    account = core.get_user(session)
+    if account is None:
+        if not owner_allows(email):
+            raise NotTheOwner(
+                "Tenhle účet nemá k aplikaci přístup. Přihlas se adresou vlastníka."
+            )
+        return None
+    if current_user is None or current_user.id != account.id:
+        raise DifferentAccount("jiny_ucet")
+    return account
+
+
 def resolve(
     session: Session,
     *,
@@ -130,15 +158,9 @@ def resolve(
         session.delete(existing)
         session.commit()
 
-    from app.auth import core
-
-    account = core.get_user(session)
+    account = check_can_join(session, email=email, current_user=current_user)
 
     if account is None:
-        if not owner_allows(email):
-            raise NotTheOwner(
-                "Tenhle účet nemá k aplikaci přístup. Přihlas se adresou vlastníka."
-            )
         account = AppUser(
             provider=provider,
             subject=subject,
@@ -152,8 +174,6 @@ def resolve(
         session.add(account)
         session.commit()
         session.refresh(account)
-    elif current_user is None or current_user.id != account.id:
-        raise DifferentAccount("jiny_ucet")
 
     session.add(
         AuthIdentity(

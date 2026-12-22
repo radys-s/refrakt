@@ -9,6 +9,7 @@ from sqlmodel import Session, select
 from sse_starlette.sse import EventSourceResponse
 
 from app.auth import ratelimit
+from app.auth.guard import client_ip
 from app.db import engine, get_session
 from app.models.conversation import Conversation, Message, utcnow
 from app.providers.client import stream_chat
@@ -43,7 +44,7 @@ _REASONING_MAX = 20000
 
 
 def _limit_chat(request: Request) -> None:
-    ip = request.client.host if request.client else "unknown"
+    ip = client_ip(request)
     try:
         ratelimit.check("chat", ip, limit=_CHAT_LIMIT, window=_CHAT_WINDOW)
     except ratelimit.RateLimited as exc:

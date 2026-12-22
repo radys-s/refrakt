@@ -104,6 +104,7 @@ class _FakeRequest:
     """Tolik z `Request`, kolik potřebuje `_limit_chat`."""
 
     client = type("C", (), {"host": "127.0.0.1"})()
+    headers: dict[str, str] = {}
 
 
 def test_a_run_that_answers_nothing_keeps_the_replaced_messages(thread, monkeypatch):

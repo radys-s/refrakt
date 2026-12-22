@@ -37,6 +37,41 @@ from app.config import settings
 from app.db import get_session
 from app.models.auth import AuthSession
 
+
+def client_ip(request: Request) -> str:
+    """The address every per-IP throttle and rate limit is keyed on.
+
+    In public mode the app sits behind proxies that append to
+    `X-Forwarded-For`, and the client writes everything to the left of their
+    entries. uvicorn's `--forwarded-allow-ips='*'` takes the leftmost entry, so
+    a client could pick a fresh bucket on every request. Instead:
+
+    1. `CLIENT_IP_HEADER`, when set and present. Only a header the edge
+       proxy overwrites may be named. On Render that is Cloudflare's
+       `CF-Connecting-IP`, which Cloudflare sets on every request and refuses
+       to accept from a client.
+    2. Otherwise the `X-Forwarded-For` entry `TRUSTED_PROXY_HOPS` from the
+       right. A shorter chain skipped a proxy (someone reached Render without
+       Cloudflare), so its rightmost entry is used: the nearest proxy wrote
+       it. The TCP peer is no fallback here, because uvicorn has already
+       replaced it with the leftmost, client-written entry.
+
+    Locally there is no proxy and nothing is read from headers: the TCP peer is
+    the truth, and a header would let anything on the machine pose as anyone.
+    """
+    if settings.public_mode:
+        if settings.client_ip_header:
+            named = request.headers.get(settings.client_ip_header, "").strip()
+            if named:
+                return named
+        forwarded = request.headers.get("x-forwarded-for", "")
+        hops = [hop.strip() for hop in forwarded.split(",") if hop.strip()]
+        if len(hops) >= settings.trusted_proxy_hops:
+            return hops[-settings.trusted_proxy_hops]
+        if hops:
+            return hops[-1]
+    return request.client.host if request.client else "unknown"
+
 LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 

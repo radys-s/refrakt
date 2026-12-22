@@ -11,7 +11,6 @@ Mounted only when `frontend/dist` exists. During local development it does not
 no-op on the machine it was written on, which is exactly right.
 """
 
-from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse

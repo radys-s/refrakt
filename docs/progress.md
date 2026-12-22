@@ -119,3 +119,18 @@ RCE v Next.js. Projekt prošel `npm audit` / OSV auditem a zranitelné závislos
 **What worked:** two free workers wrote #8 and #10 in separate worktrees; their logic held, but both re-added the `init_db()`/wipe boilerplate, which I stripped when porting. My own review found the check-then-write race in the TOTP claim; the worker's tests had not covered it.
 
 **Next:** Tomáš decides items 7, 9 and 11 (owner-claim squat, `X-Forwarded-For` on Render, GCM associated data).
+
+
+## 2026-12-22 — Owner-claim squat and proxy IP (findings #7 and #9)
+
+**What and why:** Tomáš decided the last three Low items: create the account only after email verification (#7), trust exactly one proxy hop for the client IP (#9), and leave GCM associated data as documented (#11).
+
+**Changes**
+- #7: a new address on `/email/register` writes only a `PendingSignup` row (password hash, code hash, the challenge TTL and attempt limit). `/email/verify` turns it into the account. Pending rows go out as negative `challenge_id` values, so the frontend is unchanged. The worker's first version replaced older rows for the same address. That let a stranger re-register the owner's address and swap their password into the owner's signup, because the owner types the newest code. Live rows now coexist, and a test covers that order.
+- #9: one `client_ip` helper keys every per-IP limit (auth, chat, providers). In public mode it reads `CLIENT_IP_HEADER` (`CF-Connecting-IP` on Render) or the `X-Forwarded-For` entry `TRUSTED_PROXY_HOPS` from the right (3 on Render). Locally it reads the TCP peer. The first version trusted the rightmost entry. Research showed Render runs Cloudflare in front of its own load balancer and appends to the header, so the rightmost entry is Render's proxy. That version would have put every visitor in one bucket.
+
+**Numbers:** 224 → 234 tests, green under random seeds 1, 2 and 3. The 6 pending-signup tests and the spoofed-header throttle test fail on the old code.
+
+**What worked:** the first #9 worker was stopped by its provider and the retry failed, so I wrote #9 myself. The #7 worker's code held apart from the replace-on-re-register hole.
+
+**Next:** confirm on a Render deploy that `CF-Connecting-IP` and the third-from-right `X-Forwarded-For` entry both equal the visitor's address. PR #27 merges first; this branch is stacked on it.
