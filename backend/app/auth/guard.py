@@ -37,6 +37,27 @@ from app.config import settings
 from app.db import get_session
 from app.models.auth import AuthSession
 
+
+def client_ip(request: Request) -> str:
+    """The address every per-IP throttle and rate limit is keyed on.
+
+    In public mode the app runs behind exactly one proxy, Render's, which
+    appends the address it saw to `X-Forwarded-For`. Everything to the left of
+    that last entry was written by the client and is not evidence of
+    anything. uvicorn's `--forwarded-allow-ips='*'` takes the leftmost entry,
+    so a client could pick a fresh bucket on every request. Reading the
+    rightmost entry trusts one hop, the platform's, and nothing else.
+
+    Locally there is no proxy and the header is ignored: the TCP peer is the
+    truth, and a header would let anything on the machine pose as anyone.
+    """
+    if settings.public_mode:
+        forwarded = request.headers.get("x-forwarded-for", "")
+        hops = [hop.strip() for hop in forwarded.split(",") if hop.strip()]
+        if hops:
+            return hops[-1]
+    return request.client.host if request.client else "unknown"
+
 LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 

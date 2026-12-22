@@ -23,6 +23,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app import crypto
 from app.auth import ratelimit
+from app.auth.guard import client_ip
 from app.config import settings
 from app.providers import keystore, local_llm, model_health
 from app.providers.registry import ProviderModel, active, by_id
@@ -32,7 +33,7 @@ log = logging.getLogger(__name__)
 
 
 def _limit(request: Request, key: str, *, limit: int, window: float) -> None:
-    ip = request.client.host if request.client else "unknown"
+    ip = client_ip(request)
     try:
         ratelimit.check(key, ip, limit=limit, window=window)
     except ratelimit.RateLimited as exc:

@@ -32,7 +32,7 @@ from sqlmodel import Session
 
 from app import mail
 from app.auth import challenges, core, identities, oauth, ratelimit, signup, throttle, totp
-from app.auth.guard import SAFE_METHODS, enforce_origin
+from app.auth.guard import SAFE_METHODS, client_ip, enforce_origin
 from app.config import settings
 from app.db import get_session
 from app.models.auth import AppUser, utcnow
@@ -69,18 +69,6 @@ class ResendPayload(BaseModel):
 
 class CodePayload(BaseModel):
     code: str = Field(min_length=1, max_length=64)
-
-
-def _client_ip(request: Request) -> str:
-    """The caller's address, as rewritten by uvicorn's proxy-header handling.
-
-    Behind Render's TLS terminator `request.client.host` is the proxy unless
-    uvicorn is started with `--proxy-headers --forwarded-allow-ips="*"`, which
-    the Dockerfile does. Without that every attacker in the world shares one
-    rate-limit bucket with Tomáš — and so the throttle would lock *him* out
-    while doing nothing to them.
-    """
-    return request.client.host if request.client else "unknown"
 
 
 def _issue_cookies(response: Response, token: str, csrf: str) -> None:
@@ -238,7 +226,7 @@ def auth_state(request: Request, session: Session = Depends(get_session)):
         "email_enabled": mail.is_configured() or not settings.public_mode,
         "min_passcode_length": core.MIN_PASSCODE_LEN,
         "min_password_length": MIN_EMAIL_PASSWORD_LEN,
-        "locked_for_seconds": throttle.lockout_remaining(session, _client_ip(request)),
+        "locked_for_seconds": throttle.lockout_remaining(session, client_ip(request)),
     }
 
 
@@ -285,7 +273,7 @@ def setup(
         display_name="Já",
         secret_hash=core.hash_passcode(passcode),
     )
-    return _sign_in(session, response, user, _client_ip(request))
+    return _sign_in(session, response, user, client_ip(request))
 
 
 @router.post("/login")
@@ -296,7 +284,7 @@ def login(
     session: Session = Depends(get_session),
 ):
     enforce_origin(request)
-    ip = _client_ip(request)
+    ip = client_ip(request)
     if not settings.passcode_login_enabled:
         raise HTTPException(status_code=403, detail="Přihlášení kódem je vypnuté.")
     _guard_throttle(session, ip)
@@ -464,7 +452,7 @@ async def email_register(
     `/email/verify`, once the mailed code proves the address.
     """
     enforce_origin(request)
-    ip = _client_ip(request)
+    ip = client_ip(request)
     _guard_throttle(session, ip)
 
     if not identities.valid_email(payload.email):
@@ -532,7 +520,7 @@ async def email_login(
 ):
     """Password check only. A session is issued by `/email/verify`, never here."""
     enforce_origin(request)
-    ip = _client_ip(request)
+    ip = client_ip(request)
     _guard_throttle(session, ip)
 
     email = identities.normalize_email(payload.email)
@@ -577,7 +565,7 @@ def email_verify(
 ):
     """The second factor. The only email route that issues cookies."""
     enforce_origin(request)
-    ip = _client_ip(request)
+    ip = client_ip(request)
     _guard_throttle(session, ip)
 
     if payload.challenge_id < 0:
@@ -696,7 +684,7 @@ def totp_verify(
     exactly when a user reaches this screen and cannot produce a TOTP code.
     """
     enforce_origin(request)
-    ip = _client_ip(request)
+    ip = client_ip(request)
     _guard_throttle(session, ip)
 
     try:
@@ -741,7 +729,7 @@ async def email_resend(
     session: Session = Depends(get_session),
 ):
     enforce_origin(request)
-    ip = _client_ip(request)
+    ip = client_ip(request)
     _guard_throttle(session, ip)
 
     try:
@@ -861,7 +849,7 @@ def oauth_start(provider_id: str, request: Request, session: Session = Depends(g
     # Unauthenticated and it costs a slot in the pending-handshake table, so it
     # gets a ceiling of its own.
     try:
-        ratelimit.check("oauth-start", _client_ip(request), limit=10, window=60.0)
+        ratelimit.check("oauth-start", client_ip(request), limit=10, window=60.0)
     except ratelimit.RateLimited as exc:
         raise HTTPException(
             status_code=429,
