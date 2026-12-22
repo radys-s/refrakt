@@ -20,7 +20,14 @@ from datetime import timedelta, timezone
 from sqlmodel import Session, select
 
 from app.auth import core
-from app.models.auth import EmailChallenge, RecoveryCode, utcnow
+from app.models.auth import EmailChallenge, PendingSignup, RecoveryCode, utcnow
+
+# A pending signup is verified by exactly the same machinery as a mailed
+# challenge: a hashed six-digit code, a deadline, a guess counter and a
+# last-sent stamp. Keeping one set of helpers for both is what stops the two
+# from drifting — a fix to the attempt limit or the resend rule has to land in
+# one place, not two.
+CodeRow = EmailChallenge | PendingSignup
 
 CODE_DIGITS = 6
 TTL = timedelta(minutes=10)
@@ -105,7 +112,7 @@ def load(session: Session, challenge_id: int) -> EmailChallenge:
     return challenge
 
 
-def check_usable(session: Session, challenge: EmailChallenge) -> None:
+def check_usable(session: Session, challenge: CodeRow) -> None:
     """Raise unless the challenge is still open. Expired rows are dropped."""
     if challenge.consumed_at is not None:
         raise ChallengeError("Tenhle kód už byl použitý. Nech si poslat nový.")
@@ -115,7 +122,7 @@ def check_usable(session: Session, challenge: EmailChallenge) -> None:
         raise ChallengeError("Kód vypršel. Nech si poslat nový.")
 
 
-def consume(session: Session, challenge: EmailChallenge) -> EmailChallenge:
+def consume(session: Session, challenge: CodeRow) -> CodeRow:
     """Burn the challenge without checking a code.
 
     Used by the TOTP path, where the second factor is the authenticator app and
@@ -130,6 +137,17 @@ def consume(session: Session, challenge: EmailChallenge) -> EmailChallenge:
 def verify(session: Session, challenge_id: int, code: str) -> EmailChallenge:
     """Consume the challenge if `code` is right. Raises otherwise."""
     challenge = load(session, challenge_id)
+    verify_row(session, challenge, code)
+    return challenge
+
+
+def verify_row(session: Session, challenge: CodeRow, code: str) -> CodeRow:
+    """The code check itself, for either a mailed challenge or a pending signup.
+
+    Split from `verify()` so a pending signup — which has no challenge row of
+    its own — goes through the same attempt counter, the same burn after five
+    wrong guesses and the same expiry check.
+    """
     check_usable(session, challenge)
 
     cleaned = "".join(ch for ch in (code or "") if ch.isdigit())
@@ -153,13 +171,13 @@ def verify(session: Session, challenge_id: int, code: str) -> EmailChallenge:
     raise ChallengeError(f"Nesprávný kód. Zbývají {left} pokusy.")
 
 
-def may_resend(challenge: EmailChallenge) -> int:
+def may_resend(challenge: CodeRow) -> int:
     """Seconds until a resend is allowed. 0 means now."""
     ready = _aware(challenge.last_sent_at) + RESEND_COOLDOWN
     return max(0, int((ready - utcnow()).total_seconds()))
 
 
-def rotate_code(session: Session, challenge: EmailChallenge) -> str:
+def rotate_code(session: Session, challenge: CodeRow) -> str:
     """A new code on the *same* row, so the old one stops working.
 
     Minting a second challenge instead would leave two valid codes in two

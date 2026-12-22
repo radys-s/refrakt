@@ -102,6 +102,31 @@ class EmailChallenge(SQLModel, table=True):
     last_sent_at: datetime = Field(default_factory=utcnow)
 
 
+class PendingSignup(SQLModel, table=True):
+    """A registration whose address has not been proven yet.
+
+    `/email/register` for an address with no identity writes this row and
+    nothing else: no `AppUser`, no `AuthIdentity`. Until the mailed code comes
+    back, the address is only text somebody typed — and creating the account
+    from text is how the first visitor could claim `OWNER_EMAIL` and lock the
+    owner out. The password waits here, scrypt-hashed, and `/email/verify` is
+    the only thing that turns the row into an account.
+
+    The code side is the challenge's: SHA-256, `challenges.TTL`, five attempts,
+    a resend cooldown, and a `consumed_at` that makes a replay impossible.
+    """
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    email: str = Field(index=True)
+    password_hash: str
+    code_hash: str
+    created_at: datetime = Field(default_factory=utcnow)
+    expires_at: datetime
+    attempts: int = 0
+    consumed_at: Optional[datetime] = None
+    last_sent_at: datetime = Field(default_factory=utcnow)
+
+
 class RecoveryCode(SQLModel, table=True):
     """A single-use way back in when the authenticator app is gone.
 
