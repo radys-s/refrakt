@@ -1,6 +1,7 @@
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
@@ -39,6 +40,16 @@ class Settings(BaseSettings):
     # allowlist, the session cookie and the CSRF token. The peer check was
     # never the only layer; it was the outermost one.
     public_mode: bool = False
+
+    # Where the visitor's address comes from in public mode; see
+    # `auth/guard.py:client_ip`. A header named here wins when the request
+    # carries it, and only a proxy that overwrites the header may be named
+    # here. On Render that is Cloudflare's `CF-Connecting-IP`. Otherwise the
+    # address is the `X-Forwarded-For` entry this many hops from the right,
+    # since every proxy in the chain appends one entry and the client writes
+    # everything to the left of them.
+    client_ip_header: str = ""
+    trusted_proxy_hops: int = Field(default=1, ge=1)
 
     # Pootevře lokální režim telefonu ve stejné Wi-Fi — a nic víc.
     #

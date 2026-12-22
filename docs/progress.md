@@ -127,10 +127,10 @@ RCE v Next.js. Projekt prošel `npm audit` / OSV auditem a zranitelné závislos
 
 **Changes**
 - #7: a new address on `/email/register` writes only a `PendingSignup` row (password hash, code hash, the challenge TTL and attempt limit). `/email/verify` turns it into the account. Pending rows go out as negative `challenge_id` values, so the frontend is unchanged. The worker's first version replaced older rows for the same address. That let a stranger re-register the owner's address and swap their password into the owner's signup, because the owner types the newest code. Live rows now coexist, and a test covers that order.
-- #9: one `client_ip` helper takes the rightmost `X-Forwarded-For` entry in public mode and the TCP peer locally. The auth, chat and provider limiters all use it.
+- #9: one `client_ip` helper keys every per-IP limit (auth, chat, providers). In public mode it reads `CLIENT_IP_HEADER` (`CF-Connecting-IP` on Render) or the `X-Forwarded-For` entry `TRUSTED_PROXY_HOPS` from the right (3 on Render). Locally it reads the TCP peer. The first version trusted the rightmost entry. Research showed Render runs Cloudflare in front of its own load balancer and appends to the header, so the rightmost entry is Render's proxy. That version would have put every visitor in one bucket.
 
-**Numbers:** 224 → 233 tests, green under random seeds 1, 2 and 3. The 6 pending-signup tests and the spoofed-header throttle test fail on the old code.
+**Numbers:** 224 → 234 tests, green under random seeds 1, 2 and 3. The 6 pending-signup tests and the spoofed-header throttle test fail on the old code.
 
 **What worked:** the first #9 worker was stopped by its provider and the retry failed, so I wrote #9 myself. The #7 worker's code held apart from the replace-on-re-register hole.
 
-**Next:** confirm on a Render deploy that the last `X-Forwarded-For` entry is the visitor's address. PR #27 merges first; this branch is stacked on it.
+**Next:** confirm on a Render deploy that `CF-Connecting-IP` and the third-from-right `X-Forwarded-For` entry both equal the visitor's address. PR #27 merges first; this branch is stacked on it.

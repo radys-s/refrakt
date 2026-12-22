@@ -41,21 +41,31 @@ from app.models.auth import AuthSession
 def client_ip(request: Request) -> str:
     """The address every per-IP throttle and rate limit is keyed on.
 
-    In public mode the app runs behind exactly one proxy, Render's, which
-    appends the address it saw to `X-Forwarded-For`. Everything to the left of
-    that last entry was written by the client and is not evidence of
-    anything. uvicorn's `--forwarded-allow-ips='*'` takes the leftmost entry,
-    so a client could pick a fresh bucket on every request. Reading the
-    rightmost entry trusts one hop, the platform's, and nothing else.
+    In public mode the app sits behind proxies that append to
+    `X-Forwarded-For`, and the client writes everything to the left of their
+    entries. uvicorn's `--forwarded-allow-ips='*'` takes the leftmost entry, so
+    a client could pick a fresh bucket on every request. Instead:
 
-    Locally there is no proxy and the header is ignored: the TCP peer is the
-    truth, and a header would let anything on the machine pose as anyone.
+    1. `CLIENT_IP_HEADER`, when set and present. Only a header the edge
+       proxy overwrites may be named. On Render that is Cloudflare's
+       `CF-Connecting-IP`, which Cloudflare sets on every request and refuses
+       to accept from a client.
+    2. Otherwise the `X-Forwarded-For` entry `TRUSTED_PROXY_HOPS` from the
+       right. A shorter chain did not pass through every proxy, so it proves
+       nothing and the TCP peer is used.
+
+    Locally there is no proxy and nothing is read from headers: the TCP peer is
+    the truth, and a header would let anything on the machine pose as anyone.
     """
     if settings.public_mode:
+        if settings.client_ip_header:
+            named = request.headers.get(settings.client_ip_header, "").strip()
+            if named:
+                return named
         forwarded = request.headers.get("x-forwarded-for", "")
         hops = [hop.strip() for hop in forwarded.split(",") if hop.strip()]
-        if hops:
-            return hops[-1]
+        if len(hops) >= settings.trusted_proxy_hops:
+            return hops[-settings.trusted_proxy_hops]
     return request.client.host if request.client else "unknown"
 
 LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}

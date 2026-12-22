@@ -62,8 +62,8 @@ EXPOSE 8000
 # `--proxy-headers` lets uvicorn take the scheme and client address from
 # Render's proxy. The address it picks (the leftmost `X-Forwarded-For` entry)
 # is client-written, so nothing security-relevant reads it:
-# `app.auth.guard.client_ip` keys every per-IP limit on the rightmost entry,
-# the one Render's proxy appends. Trusting `*` is safe only because nothing
+# `app.auth.guard.client_ip` keys every per-IP limit on CLIENT_IP_HEADER or
+# the X-Forwarded-For entry TRUSTED_PROXY_HOPS from the right (render.yaml). Trusting `*` is safe only because nothing
 # but the platform's proxy can reach this container.
 #
 # One worker is deliberate: the free tier has 512 MB, streaming responses hold

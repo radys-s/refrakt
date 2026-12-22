@@ -24,6 +24,15 @@ services:
       # ---------------------------------------------------------- deployment
       - key: PUBLIC_MODE
         value: "1"
+      # Render sits behind Cloudflare, which sets CF-Connecting-IP to the
+      # visitor and rejects a client-sent one. X-Forwarded-For arrives as
+      # "<client-written>, <visitor>, <cloudflare>, <render>", so the fallback
+      # is the third entry from the right. Not yet confirmed on a live deploy:
+      # check that both agree with the address you browse from.
+      - key: CLIENT_IP_HEADER
+        value: CF-Connecting-IP
+      - key: TRUSTED_PROXY_HOPS
+        value: "3"
       # JSON, not a bare string: these are list fields, and pydantic-settings
       # parses list-typed environment variables as JSON. `ALLOWED_HOSTS=prizma
       # .onrender.com` would fail to parse and the app would not start.
