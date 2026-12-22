@@ -35,6 +35,31 @@ import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 
+@pytest.fixture(scope="session")
+def schema():
+    """The full schema, built once. Outside the tests the app's lifespan builds
+    it, so before this only tests that used `client` could count on it."""
+    from app.db import engine, init_db
+
+    init_db()
+    return engine
+
+
+@pytest.fixture(autouse=True)
+def fresh_db(schema):
+    """Every test starts on empty tables.
+
+    All tests share one SQLite file, so rows one test left behind (an owner
+    account, say) used to change what the next one saw, and a file could pass
+    in the full suite and fail on its own, or the other way round.
+    """
+    from sqlmodel import SQLModel
+
+    with schema.begin() as conn:
+        for table in reversed(SQLModel.metadata.sorted_tables):
+            conn.execute(table.delete())
+
+
 @pytest.fixture()
 def client():
     """A client whose requests look like a browser on the deployed origin.

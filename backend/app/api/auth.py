@@ -27,6 +27,7 @@ from urllib.parse import parse_qs, quote
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
+from sqlalchemy import or_, update
 from sqlmodel import Session
 
 from app import mail
@@ -34,7 +35,7 @@ from app.auth import challenges, core, identities, oauth, ratelimit, throttle, t
 from app.auth.guard import SAFE_METHODS, enforce_origin
 from app.config import settings
 from app.db import get_session
-from app.models.auth import AppUser
+from app.models.auth import AppUser, utcnow
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -552,6 +553,23 @@ def email_verify(
     return _sign_in(session, response, user, ip)
 
 
+def _claim_totp_step(session: Session, user: AppUser, step: int) -> bool:
+    """Record `step` as the user's last accepted TOTP step, unless it is not newer.
+
+    One conditional UPDATE, so two requests racing with the same code cannot
+    both read the old step and both get in: the database lets one through.
+    """
+    claimed = session.execute(
+        update(AppUser)
+        .where(AppUser.id == user.id)
+        .where(or_(AppUser.totp_last_step.is_(None), AppUser.totp_last_step < step))
+        .values(totp_last_step=step)
+    ).rowcount
+    session.commit()
+    session.refresh(user)
+    return claimed == 1
+
+
 @router.post("/totp/verify")
 def totp_verify(
     payload: VerifyPayload,
@@ -583,9 +601,14 @@ def totp_verify(
         raise _fail(session, ip, "Dvoufázové ověření není nastavené.")
 
     code = payload.code.strip()
-    if not totp.verify(user.totp_secret, code) and not challenges.redeem_recovery(
-        session, user.id, code
-    ):
+    step = totp.matched_step(user.totp_secret, code)
+    if step is not None and not _claim_totp_step(session, user, step):
+        # A code is only good once. One whose step was already accepted is a
+        # replay and is refused exactly like a wrong code: same status, same
+        # message, same failure counting.
+        step = None
+
+    if step is None and not challenges.redeem_recovery(session, user.id, code):
         # Counted on the challenge as well as the IP, so five wrong codes burn
         # this login attempt and force the password step to be repeated.
         challenge.attempts += 1
@@ -607,6 +630,9 @@ async def email_resend(
     session: Session = Depends(get_session),
 ):
     enforce_origin(request)
+    ip = _client_ip(request)
+    _guard_throttle(session, ip)
+
     try:
         challenge = challenges.load(session, payload.challenge_id)
     except challenges.ChallengeError as exc:
@@ -616,6 +642,8 @@ async def email_resend(
         raise HTTPException(status_code=409, detail="Tenhle krok se e-mailem neověřuje.")
     if challenge.consumed_at is not None:
         raise HTTPException(status_code=409, detail="Tenhle kód už byl použitý.")
+    if challenges._aware(challenge.expires_at) <= utcnow():
+        raise HTTPException(status_code=410, detail="Kód vypršel. Začni přihlášení znovu.")
 
     wait = challenges.may_resend(challenge)
     if wait:
@@ -656,10 +684,15 @@ def totp_confirm(
     user = _require_session(request, session)
     if not user.totp_secret:
         raise HTTPException(status_code=409, detail="Nejdřív si nech vygenerovat klíč.")
-    if not totp.verify(user.totp_secret, payload.code):
+    step = totp.matched_step(user.totp_secret, payload.code)
+    if step is None:
         raise HTTPException(status_code=401, detail="Kód nesedí. Zkontroluj čas na telefonu.")
 
+    # The watermark starts at enrolment, not at the first login: without it the
+    # code that proved the app was configured could still be typed back at
+    # `/totp/verify` to sign in.
     user.totp_confirmed = True
+    user.totp_last_step = step
     session.add(user)
     session.commit()
     # Issued here and shown exactly once: they are the only way back in if the

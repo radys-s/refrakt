@@ -164,11 +164,13 @@ def rotate_code(session: Session, challenge: EmailChallenge) -> str:
 
     Minting a second challenge instead would leave two valid codes in two
     emails, which quietly doubles an attacker's odds for every resend.
+
+    A resend must not extend the challenge's life or reset the guess limit:
+    doing either would let anyone keep an expired (or burned-out) challenge
+    alive forever by resending.
     """
     code = generate_code()
     challenge.code_hash = _hash(code)
-    challenge.attempts = 0
-    challenge.expires_at = core.utc_naive(utcnow() + TTL)
     challenge.last_sent_at = core.utc_naive(utcnow())
     session.add(challenge)
     session.commit()

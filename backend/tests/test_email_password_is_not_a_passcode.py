@@ -13,38 +13,16 @@ import importlib.util
 from pathlib import Path
 
 import pytest
-from sqlmodel import Session, select
 
 from app.auth import core, identities, throttle
-from app.db import engine, init_db
 from app.models.auth import (
     AppUser,
     AuthIdentity,
-    AuthSession,
-    EmailChallenge,
-    LoginAttempt,
-    RecoveryCode,
 )
 
 ORIGIN = {"Origin": "https://testserver"}
 OWNER = "owner@example.com"
 PASSWORD = "Heslo-k-mailu-123"
-
-
-def _wipe() -> None:
-    init_db()  # the tables exist only once something has started the app
-    with Session(engine) as session:
-        for model in (AuthSession, EmailChallenge, RecoveryCode, AuthIdentity, LoginAttempt, AppUser):
-            for row in session.exec(select(model)).all():
-                session.delete(row)
-        session.commit()
-
-
-@pytest.fixture(autouse=True)
-def no_account():
-    _wipe()
-    yield
-    _wipe()
 
 
 @pytest.fixture()
